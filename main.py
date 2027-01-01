@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, Request, HTTPException
+from fastapi import FastAPI, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from agents.classifier_agent.classifier import ClassifierAgent
 from agents.email_agent.email_agent import EmailAgent
@@ -8,7 +8,7 @@ from core.routers.action_router import ActionRouter
 from core.memory.redis_client import MemoryStore
 import os
 import logging
-from datetime import datetime
+import uuid
 
 # Set up logging
 os.makedirs("logs", exist_ok=True)
@@ -19,17 +19,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # the frontend enforces the same limit
+
+ALLOWED_ORIGINS = os.getenv(
+    "ALLOWED_ORIGINS", "http://localhost:8080,http://127.0.0.1:8080"
+).split(",")
+
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["POST"],
     allow_headers=["*"],
 )
-
-# Dummy endpoints unchanged...
 
 # Initialize components
 classifier = ClassifierAgent()
@@ -39,69 +42,78 @@ pdf_agent = PDFAgent()
 action_router = ActionRouter()
 memory_store = MemoryStore()
 
-@app.post("/process-file")
-async def process_file(file: UploadFile):
-    try:
-        filename = file.filename
-        ext = os.path.splitext(filename)[1].lower()
-        source_id = os.path.splitext(filename)[0]
 
-        logger.info(f"Started processing: {filename}")
+# A plain `def` so that FastAPI runs the blocking LLM, Redis and HTTP calls
+# in a worker thread instead of on the event loop.
+@app.post("/process-file")
+def process_file(file: UploadFile):
+    # The client's filename is used only as a label, never as a path on disk.
+    filename = os.path.basename((file.filename or "").replace("\\", "/"))
+    try:
+        stem, ext = os.path.splitext(filename)
+        ext = ext.lower()
+        source_id = f"{stem}-{uuid.uuid4().hex[:8]}"
+
+        raw = file.file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File is larger than 10 MB")
+
+        logger.info("Started processing: %r (%s)", filename, source_id)
 
         # Read content
         if ext == ".pdf":
-            temp_path = f"temp_{filename}"
-            with open(temp_path, "wb") as f_out:
-                content_bytes = await file.read()
-                f_out.write(content_bytes)
-            content = None
+            content = pdf_agent.extract_text(raw)
         else:
-            content_bytes = await file.read()
-            content = content_bytes.decode("utf-8")
-            temp_path = None
+            try:
+                content = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                # Emails can use other charsets, which the email parser handles.
+                if ext not in (".eml", ".txt"):
+                    raise HTTPException(status_code=400, detail="Unsupported format")
+                content = raw.decode("utf-8", errors="replace")
 
         # Classify
-        classification = classifier.classify(filename, content if content else "")
-        logger.info(f"Classification result: {classification}")
+        fmt = classifier.detect_format(filename, content)
+        if fmt == "Unknown":
+            raise HTTPException(status_code=400, detail="Unsupported format")
+        intent_text = content
+        if fmt == "Email":
+            fields = email_agent.extract_fields(raw)
+            intent_text = f"Subject: {fields['subject']}\n\n{fields['body']}"
+        classification = {"format": fmt, "intent": classifier.detect_intent(intent_text)}
+        logger.info("Classification result: %s", classification)
 
         # Agent processing
-        if classification["format"] == "Email":
-            result = email_agent.process(filename, content, classification)
-            action = result["action"]
-        elif classification["format"] == "JSON":
-            result = json_agent.process(filename, content, classification)
-            action = "alert" if not result["valid"] else "accept"
-        elif classification["format"] == "PDF":
-            result = pdf_agent.process(temp_path, classification)
-            action = result.get("flag", "accepted")
+        if fmt == "Email":
+            result = email_agent.process(filename, raw, classification, source_id)
+        elif fmt == "JSON":
+            result = json_agent.process(filename, content, classification, source_id)
         else:
-            raise HTTPException(status_code=400, detail="Unsupported format")
+            result = pdf_agent.process(filename, classification, source_id, text=content)
 
-        logger.info(f"Processing result: {result}")
+        # Suspected fraud is a risk alert, whatever the agent decided
+        if classification["intent"] == "Fraud Risk":
+            result["action"] = "alert"
+            memory_store.log_action(source_id, result["action"])
 
         # Action routing
         payload = {"source_id": source_id, "result": result}
-        action_result = action_router.route_action(
-            action if action in action_router.endpoints else "routine", 
-            payload
+        action_result = action_router.route_action(result["action"], payload)
+        # Document contents are deliberately kept out of the log file.
+        logger.info(
+            "Action %s for %s: %s",
+            result["action"], source_id, action_result["status"]
         )
-        logger.info(f"Action result: {action_result}")
-
-        # Get and log full trace
-        trace = memory_store.get_full_trace(source_id)
-        logger.info(f"Redis trace data: {trace}")
-
-        # Cleanup
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
 
         return {
             "classification": classification,
             "processing_result": result,
             "action_router_result": action_result,
-            "full_trace": trace
+            "full_trace": memory_store.get_full_trace(source_id)
         }
 
-    except Exception as e:
-        logger.error(f"Error processing {filename}: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error processing %r", filename)
+        raise HTTPException(status_code=500, detail="Processing failed")

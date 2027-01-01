@@ -1,36 +1,34 @@
 import unittest
 from agents.json_agent.json_agent import JSONAgent
 
+
 class TestJSONAgent(unittest.TestCase):
     def setUp(self):
         self.agent = JSONAgent()
 
-    def test_valid_json(self):
-        content = '{"order_id": 123, "customer": "Alice", "amount": 99.99, "items": ["item1", "item2"]}'
-        result = self.agent.process(content)
+    def run_agent(self, content):
+        return self.agent.process("order.json", content, {})
+
+    def test_valid(self):
+        result = self.run_agent('{"order_id": 1, "customer": "A", "amount": 9.5}')
         self.assertTrue(result["valid"])
-        self.assertIsNone(result.get("alert", None))
+        self.assertEqual(result["action"], "accepted")
 
     def test_missing_field(self):
-        content = '{"order_id": 123, "customer": "Alice", "items": ["item1", "item2"]}'
-        result = self.agent.process(content)
-        self.assertFalse(result["valid"])
-        self.assertIn("Missing field: amount", result["anomalies"])
-        self.assertEqual(result["alert"], "Anomaly detected and logged")
+        result = self.run_agent('{"order_id": 1, "customer": "A"}')
+        self.assertEqual(result["anomalies"], ["Missing field: amount"])
+        self.assertEqual(result["action"], "alert")
 
     def test_type_error(self):
-        content = '{"order_id": "not-an-int", "customer": "Alice", "amount": 99.99, "items": ["item1"]}'
-        result = self.agent.process(content)
-        self.assertFalse(result["valid"])
-        self.assertIn("Type error: order_id should be int", result["anomalies"])
-        self.assertEqual(result["alert"], "Anomaly detected and logged")
+        result = self.run_agent('{"order_id": "1", "customer": "A", "amount": 2}')
+        self.assertEqual(result["anomalies"], ["order_id should be int"])
 
     def test_invalid_json(self):
-        content = '{order_id: 123, customer: Alice, amount: 99.99, items: [item1]}'
-        result = self.agent.process(content)
-        self.assertFalse(result["valid"])
-        self.assertIn("Invalid JSON", result["anomalies"])
-        self.assertEqual(result["alert"], "Anomaly detected and logged")
+        self.assertEqual(self.run_agent("{oops")["anomalies"], ["Invalid JSON"])
 
-if __name__ == '__main__':
+    def test_array(self):
+        self.assertEqual(self.run_agent("[1, 2]")["anomalies"], ["JSON root should be an object"])
+
+
+if __name__ == "__main__":
     unittest.main()
