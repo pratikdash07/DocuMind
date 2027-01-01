@@ -10,7 +10,7 @@ dotenv.load_dotenv()
 
 class ClassifierAgent:
     def __init__(self):
-        self.llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash")
+        self.llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
         self.intent_labels = ["RFQ", "Complaint", "Invoice", "Regulation", "Fraud Risk"]
         # For fallback rule-based detection
         self.intent_examples = {
@@ -89,7 +89,13 @@ Content:
         prompt = ChatPromptTemplate.from_template(prompt_str)
         chain = prompt | self.llm
         try:
-            result = chain.invoke({"content": content}).content.strip()
+            result = chain.invoke({"content": content}).content
+            # Gemini 3 models can return a list of content blocks instead of a string
+            if isinstance(result, list):
+                result = " ".join(
+                    block if isinstance(block, str) else block.get("text", "")
+                    for block in result
+                )
             for label in self.intent_labels:
                 if label.lower() in result.lower():
                     return label
