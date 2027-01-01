@@ -1,41 +1,40 @@
 import unittest
 from agents.classifier_agent.classifier import ClassifierAgent
+from tests.helpers import FakeLLM
+
 
 class TestClassifierAgent(unittest.TestCase):
     def setUp(self):
-        self.agent = ClassifierAgent()
+        self.agent = ClassifierAgent(llm=FakeLLM())
 
-    def test_detect_format_json(self):
-        content = '{"key": "value"}'
-        fmt = self.agent.detect_format("sample.json", content)
-        self.assertEqual(fmt, "JSON")
+    def test_detect_format(self):
+        self.assertEqual(self.agent.detect_format("a.json", "{}"), "JSON")
+        self.assertEqual(self.agent.detect_format("a.eml", ""), "Email")
+        self.assertEqual(self.agent.detect_format("a.pdf", ""), "PDF")
+        self.assertEqual(self.agent.detect_format("a.docx", "hello"), "Unknown")
 
-    def test_detect_format_email(self):
-        content = "From: test@example.com\nSubject: Test Email\nBody: Hello"
-        fmt = self.agent.detect_format("sample.eml", content)
-        self.assertEqual(fmt, "Email")
+    def test_keyword_rules_when_llm_fails(self):
+        self.assertEqual(self.agent.detect_intent("We need a quotation."), "RFQ")
+        self.assertEqual(self.agent.detect_intent("I have a complaint."), "Complaint")
 
-    def test_detect_format_pdf(self):
-        content = "%PDF-1.4"
-        fmt = self.agent.detect_format("sample.pdf", content)
-        self.assertEqual(fmt, "PDF")
+    def test_reply_as_content_blocks(self):
+        agent = ClassifierAgent(llm=FakeLLM([{"type": "text", "text": "Regulation"}]))
+        self.assertEqual(agent.detect_intent("Some text"), "Regulation")
 
-    def test_detect_intent_rfq(self):
-        content = "We need a quotation for your services."
-        intent = self.agent.detect_intent(content)
-        self.assertEqual(intent, "RFQ")
+    def test_braces_reach_the_llm(self):
+        llm = FakeLLM("Invoice")
+        self.assertEqual(ClassifierAgent(llm=llm).detect_intent("Pay {this} {"), "Invoice")
+        self.assertEqual(llm.calls, 1)
 
-    def test_detect_intent_complaint(self):
-        content = "I have a complaint about your product."
-        intent = self.agent.detect_intent(content)
-        self.assertEqual(intent, "Complaint")
+    def test_empty_content_skips_llm(self):
+        llm = FakeLLM("Invoice")
+        self.assertEqual(ClassifierAgent(llm=llm).detect_intent("  "), "Unknown")
+        self.assertEqual(llm.calls, 0)
 
-    def test_classify_email_invoice(self):
-        content = "From: billing@company.com\nSubject: Invoice\nPlease find attached invoice."
-        result = self.agent.classify("invoice.eml", content)
-        self.assertEqual(result["format"], "Email")
-        self.assertEqual(result["intent"], "Invoice")
+    def test_suspicious_invoice_is_fraud_risk(self):
+        content = '{"order_id": 1, "customer": "x", "amount": 5, "note": "Looks suspicious"}'
+        self.assertEqual(self.agent.detect_intent(content), "Fraud Risk")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     unittest.main()
-
